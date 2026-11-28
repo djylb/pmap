@@ -1,0 +1,57 @@
+version: "2"
+
+linters:
+  default: all
+  disable:
+    # Match standard Go formatting and zero-value conventions.
+    - wsl
+    - wsl_v5
+    - nlreturn
+    - varnamelen
+    - noinlineerr
+    - embeddedstructfieldcheck
+    - lll
+    - exhaustruct
+    - exhaustruct_v5
+    # Keep tree operations together with the helpers that implement them.
+    - funcorder
+    # The module has only standard library runtime imports.
+    - depguard
+    - gomodguard
+    # These tests measure process-wide allocation counts or inspect tree nodes.
+    - paralleltest
+    - tparallel
+    - testpackage
+  settings:
+    govet:
+      enable-all: true
+    staticcheck:
+      checks: [all]
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    ireturn:
+      allow: [anon, error, empty, generic, stdlib]
+    mnd:
+      # Tree splits divide a node's entries in half.
+      ignored-numbers: ['2']
+    thelper:
+      tb:
+        name: false
+  exclusions:
+    rules:
+      # Enforce struct size without ordering fields by pointer bytes.
+      - linters: [govet]
+        text: '^fieldalignment: .+ has [0-9]+ leading bytes of pointer data but optimal value is [0-9]+$'
+      # Differential and boundary tests keep the operation sequence and its
+      # assertions together and use literal fixture values.
+      - path: _test\.go
+        linters: [cyclop, funlen, gocognit, goconst, nestif]
+      # The tests use deliberately seeded random generators.
+      - path: _test\.go
+        linters: [gosec]
+        text: G404
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
