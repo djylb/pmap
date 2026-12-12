@@ -31,7 +31,9 @@ func DiffEntries[K cmp.Ordered, V any](old, current Map[K, V], equal func(old, c
 		panic("pmap: nil equality function")
 	}
 	return func(yield func(K, EntryChange[V]) bool) {
-		diff(old.root, current.root, func(k K, a V, inA bool, b V, inB bool) bool {
+		diff(old.root, current.root, func(k K, oldSlot, currentSlot slot) bool {
+			inA, inB := oldSlot.array.data != nil, currentSlot.array.data != nil
+			a, b := value[V](oldSlot), value[V](currentSlot)
 			if inA && inB && equal(a, b) {
 				return true
 			}
@@ -81,19 +83,19 @@ func DiffContent[K cmp.Ordered, V any](name string, a, b Map[K, V], equal func(V
 // cursor walks a tree in key order. Its head is either a whole subtree not
 // yet opened or a single entry of a leaf, so that two cursors can step over
 // a subtree both trees share without opening it.
-type cursor[K cmp.Ordered, V any] struct {
-	stack  []frame[K, V]
+type cursor[K cmp.Ordered] struct {
+	stack  []frame[K]
 	height int // of the tree
 }
 
-type frame[K cmp.Ordered, V any] struct {
-	n     *node[K, V]
+type frame[K cmp.Ordered] struct {
+	n     *node[K]
 	i     int // next child or entry
 	depth int
 }
 
-func newCursor[K cmp.Ordered, V any](root *node[K, V]) *cursor[K, V] {
-	c := &cursor[K, V]{}
+func newCursor[K cmp.Ordered](root *node[K]) *cursor[K] {
+	c := &cursor[K]{}
 	if root == nil {
 		return c
 	}
@@ -101,13 +103,13 @@ func newCursor[K cmp.Ordered, V any](root *node[K, V]) *cursor[K, V] {
 		c.height++
 	}
 	// A frame of a stand-in parent whose one child is the root.
-	c.stack = append(c.stack, frame[K, V]{n: &node[K, V]{kids: []*node[K, V]{root}}, depth: -1})
+	c.stack = append(c.stack, frame[K]{n: &node[K]{kids: []*node[K]{root}}, depth: -1})
 	c.settle()
 	return c
 }
 
 // settle pops the frames that are done.
-func (c *cursor[K, V]) settle() {
+func (c *cursor[K]) settle() {
 	for len(c.stack) > 0 {
 		f := &c.stack[len(c.stack)-1]
 		if f.n.leaf() && f.i < len(f.n.keys) || !f.n.leaf() && f.i < len(f.n.kids) {
@@ -117,11 +119,11 @@ func (c *cursor[K, V]) settle() {
 	}
 }
 
-func (c *cursor[K, V]) done() bool { return len(c.stack) == 0 }
+func (c *cursor[K]) done() bool { return len(c.stack) == 0 }
 
 // head returns the subtree at the head and its height, or nil and -1 when
 // the head is an entry.
-func (c *cursor[K, V]) head() (*node[K, V], int) {
+func (c *cursor[K]) head() (*node[K], int) {
 	f := &c.stack[len(c.stack)-1]
 	if f.n.leaf() {
 		return nil, -1
@@ -130,7 +132,7 @@ func (c *cursor[K, V]) head() (*node[K, V], int) {
 }
 
 // firstKey returns the first key of the head subtree or the current entry.
-func (c *cursor[K, V]) firstKey(subtree *node[K, V]) K {
+func (c *cursor[K]) firstKey(subtree *node[K]) K {
 	if subtree != nil {
 		return subtree.keys[0]
 	}
@@ -138,34 +140,34 @@ func (c *cursor[K, V]) firstKey(subtree *node[K, V]) K {
 	return f.n.keys[f.i]
 }
 
-func (c *cursor[K, V]) entry() (K, V) {
+func (c *cursor[K]) entry() (K, slot) {
 	f := &c.stack[len(c.stack)-1]
-	return f.n.keys[f.i], f.n.vals[f.i]
+	return f.n.keys[f.i], f.n.slot(f.i)
 }
 
 // next steps over the head, entry or subtree.
-func (c *cursor[K, V]) next() {
+func (c *cursor[K]) next() {
 	c.stack[len(c.stack)-1].i++
 	c.settle()
 }
 
 // open replaces the subtree at the head by its children or entries.
-func (c *cursor[K, V]) open() {
+func (c *cursor[K]) open() {
 	f := &c.stack[len(c.stack)-1]
 	n, d := f.n.kids[f.i], f.depth+1
 	f.i++
-	c.stack = append(c.stack, frame[K, V]{n: n, depth: d})
+	c.stack = append(c.stack, frame[K]{n: n, depth: d})
 	c.settle()
 }
 
 // diff calls fn with both entries for each key outside shared subtrees.
 // It stops when fn returns false.
-func diff[K cmp.Ordered, V any](a, b *node[K, V], fn func(k K, va V, inA bool, vb V, inB bool) bool) {
+func diff[K cmp.Ordered](a, b *node[K], fn func(K, slot, slot) bool) {
 	if a == b {
 		return
 	}
 	ca, cb := newCursor(a), newCursor(b)
-	var zero V
+	var zero slot
 	for !ca.done() && !cb.done() {
 		na, ha := ca.head()
 		nb, hb := cb.head()
@@ -179,14 +181,14 @@ func diff[K cmp.Ordered, V any](a, b *node[K, V], fn func(k K, va V, inA bool, v
 			return
 		}
 	}
-	ca.drain(func(k K, v V) bool { return fn(k, v, true, zero, false) })
-	cb.drain(func(k K, v V) bool { return fn(k, zero, false, v, true) })
+	ca.drain(func(k K, v slot) bool { return fn(k, v, zero) })
+	cb.drain(func(k K, v slot) bool { return fn(k, zero, v) })
 }
 
 // openHeads opens the subtree heads needed to reach the next entry or pair.
 // A later head stays unopened until the other cursor reaches its first key,
 // allowing the cursors to meet at a shared subtree.
-func openHeads[K cmp.Ordered, V any](a, b *cursor[K, V], na, nb *node[K, V], ha, hb, order int) bool {
+func openHeads[K cmp.Ordered](a, b *cursor[K], na, nb *node[K], ha, hb, order int) bool {
 	switch {
 	case order < 0:
 		if na == nil {
@@ -212,28 +214,28 @@ func openHeads[K cmp.Ordered, V any](a, b *cursor[K, V], na, nb *node[K, V], ha,
 }
 
 // mergeEntries consumes the earlier head entry, or both when keys match.
-func mergeEntries[K cmp.Ordered, V any](a, b *cursor[K, V], order int, fn func(K, V, bool, V, bool) bool) bool {
-	var zero V
+func mergeEntries[K cmp.Ordered](a, b *cursor[K], order int, fn func(K, slot, slot) bool) bool {
+	var zero slot
 	switch order {
 	case -1:
 		k, v := a.entry()
 		a.next()
-		return fn(k, v, true, zero, false)
+		return fn(k, v, zero)
 	case 1:
 		k, v := b.entry()
 		b.next()
-		return fn(k, zero, false, v, true)
+		return fn(k, zero, v)
 	default:
 		k, va := a.entry()
 		_, vb := b.entry()
 		a.next()
 		b.next()
-		return fn(k, va, true, vb, true)
+		return fn(k, va, vb)
 	}
 }
 
 // drain yields every entry left in the cursor.
-func (c *cursor[K, V]) drain(yield func(K, V) bool) {
+func (c *cursor[K]) drain(yield func(K, slot) bool) {
 	for !c.done() {
 		if n, _ := c.head(); n != nil {
 			c.open()

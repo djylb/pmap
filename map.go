@@ -20,7 +20,8 @@ import (
 // Values are stored and returned by assignment. Keep referenced data
 // immutable or synchronize access to it independently.
 type Map[K cmp.Ordered, V any] struct {
-	root *node[K, V]
+	_    [0]*V
+	root *node[K]
 }
 
 // Len returns the number of entries.
@@ -32,27 +33,27 @@ func (m Map[K, V]) Len() int {
 }
 
 // Get returns the value of k, or the zero value and false when k is absent.
-func (m Map[K, V]) Get(k K) (V, bool) { return get(m.root, k) }
+func (m Map[K, V]) Get(k K) (V, bool) { return get[K, V](m.root, k) }
 
 // Has reports whether m has k.
 func (m Map[K, V]) Has(k K) bool {
-	_, ok := get(m.root, k)
+	_, ok := get[K, V](m.root, k)
 	return ok
 }
 
 // With returns m with k mapped to v.
 func (m Map[K, V]) With(k K, v V) Map[K, V] {
-	root, _ := treeSet(nil, m.root, k, v)
-	return Map[K, V]{root}
+	root := treeSet(nil, m.root, k, v)
+	return Map[K, V]{root: root}
 }
 
 // Without returns m without k; m itself when k is absent.
 func (m Map[K, V]) Without(k K) Map[K, V] {
-	root, removed := treeDel(nil, m.root, k)
+	root, removed := treeDel(nil, m.root, k, operations[V]())
 	if !removed {
 		return m
 	}
-	return Map[K, V]{root}
+	return Map[K, V]{root: root}
 }
 
 // All yields every entry in ascending key order.
@@ -116,7 +117,7 @@ func (m Map[K, V]) At(i int) (K, V) {
 	if i < 0 || i >= m.Len() {
 		panic("pmap: index out of range")
 	}
-	return at(m.root, i)
+	return at[K, V](m.root, i)
 }
 
 // Min returns the first entry in key order, or the zero values and false
@@ -127,7 +128,7 @@ func (m Map[K, V]) Min() (K, V, bool) {
 		var value V
 		return key, value, false
 	}
-	key, value := at(m.root, 0)
+	key, value := at[K, V](m.root, 0)
 	return key, value, true
 }
 
@@ -139,7 +140,7 @@ func (m Map[K, V]) Max() (K, V, bool) {
 		var value V
 		return key, value, false
 	}
-	key, value := at(m.root, m.root.size-1)
+	key, value := at[K, V](m.root, m.root.size-1)
 	return key, value, true
 }
 
@@ -149,7 +150,8 @@ func (m Map[K, V]) Max() (K, V, bool) {
 // A Builder must not be copied after first use. Use one goroutine at a time
 // or synchronize all access, including iteration.
 type Builder[K cmp.Ordered, V any] struct {
-	root *node[K, V]
+	_    [0]*V
+	root *node[K]
 	own  *owner
 }
 
@@ -169,17 +171,17 @@ func (b *Builder[K, V]) owner() *owner {
 }
 
 // Set maps k to v.
-func (b *Builder[K, V]) Set(k K, v V) { b.root, _ = treeSet(b.owner(), b.root, k, v) }
+func (b *Builder[K, V]) Set(k K, v V) { b.root = treeSet(b.owner(), b.root, k, v) }
 
 // Delete removes k and reports whether it was there.
 func (b *Builder[K, V]) Delete(k K) bool {
 	var removed bool
-	b.root, removed = treeDel(b.owner(), b.root, k)
+	b.root, removed = treeDel(b.owner(), b.root, k, operations[V]())
 	return removed
 }
 
 // Get returns the value of k, or the zero value and false when k is absent.
-func (b *Builder[K, V]) Get(k K) (V, bool) { return get(b.root, k) }
+func (b *Builder[K, V]) Get(k K) (V, bool) { return get[K, V](b.root, k) }
 
 // Has reports whether the builder has k.
 func (b *Builder[K, V]) Has(k K) bool {
@@ -188,31 +190,31 @@ func (b *Builder[K, V]) Has(k K) bool {
 }
 
 // Len returns the number of entries.
-func (b *Builder[K, V]) Len() int { return Map[K, V]{b.root}.Len() }
+func (b *Builder[K, V]) Len() int { return Map[K, V]{root: b.root}.Len() }
 
 // After yields the current entries with keys strictly greater than k in
 // ascending order. Each traversal starts from the current state. Keep the
 // Builder unchanged until the traversal returns.
 func (b *Builder[K, V]) After(k K) iter.Seq2[K, V] {
-	return func(yield func(K, V) bool) { (Map[K, V]{b.root}).After(k)(yield) }
+	return func(yield func(K, V) bool) { (Map[K, V]{root: b.root}).After(k)(yield) }
 }
 
 // Before yields the current entries with keys strictly less than k in
 // descending order. Its traversal follows the same rules as After.
 func (b *Builder[K, V]) Before(k K) iter.Seq2[K, V] {
-	return func(yield func(K, V) bool) { (Map[K, V]{b.root}).Before(k)(yield) }
+	return func(yield func(K, V) bool) { (Map[K, V]{root: b.root}).Before(k)(yield) }
 }
 
 // All yields the current entries in ascending order. Its traversal follows
 // the same rules as After.
 func (b *Builder[K, V]) All() iter.Seq2[K, V] {
-	return func(yield func(K, V) bool) { (Map[K, V]{b.root}).All()(yield) }
+	return func(yield func(K, V) bool) { (Map[K, V]{root: b.root}).All()(yield) }
 }
 
 // Backward yields the current entries in descending order. Its traversal
 // follows the same rules as After.
 func (b *Builder[K, V]) Backward() iter.Seq2[K, V] {
-	return func(yield func(K, V) bool) { (Map[K, V]{b.root}).Backward()(yield) }
+	return func(yield func(K, V) bool) { (Map[K, V]{root: b.root}).Backward()(yield) }
 }
 
 // Keys yields the current keys in ascending order. Its traversal follows
@@ -233,8 +235,8 @@ func keys[K cmp.Ordered, V any](seq iter.Seq2[K, V]) iter.Seq[K] {
 // to the Builder leave the returned Map unchanged.
 func (b *Builder[K, V]) Map() Map[K, V] {
 	if b.root != nil && b.own != nil {
-		b.root.trim(b.own)
+		b.root.trim(b.own, operations[V]())
 	}
 	b.own = nil
-	return Map[K, V]{b.root}
+	return Map[K, V]{root: b.root}
 }

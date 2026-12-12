@@ -14,14 +14,14 @@ import (
 // check verifies the tree invariants below root: keys ascend, inner keys are
 // the least key of each child, sizes add up, widths are bounded, no node is
 // empty, and all leaves lie at one depth.
-func check[K cmp.Ordered, V any](t testing.TB, root *node[K, V]) {
+func check[K cmp.Ordered](t testing.TB, root *node[K]) {
 	t.Helper()
 	if root == nil {
 		return
 	}
 	leafDepth := -1
-	var walk func(n *node[K, V], depth int) int
-	walk = func(n *node[K, V], depth int) int {
+	var walk func(n *node[K], depth int) int
+	walk = func(n *node[K], depth int) int {
 		if len(n.keys) == 0 {
 			t.Fatalf("empty node at depth %d", depth)
 		}
@@ -31,8 +31,8 @@ func check[K cmp.Ordered, V any](t testing.TB, root *node[K, V]) {
 			}
 		}
 		if n.leaf() {
-			if len(n.keys) > maxLeaf || len(n.vals) != len(n.keys) {
-				t.Fatalf("leaf width %d/%d", len(n.keys), len(n.vals))
+			if len(n.keys) > maxLeaf || n.vals.data == nil {
+				t.Fatalf("leaf width %d, values %p", len(n.keys), n.vals.data)
 			}
 			if leafDepth < 0 {
 				leafDepth = depth
@@ -44,7 +44,7 @@ func check[K cmp.Ordered, V any](t testing.TB, root *node[K, V]) {
 			}
 			return n.size
 		}
-		if len(n.kids) > maxInner || len(n.kids) != len(n.keys) || n.vals != nil {
+		if len(n.kids) > maxInner || len(n.kids) != len(n.keys) || n.vals.data != nil {
 			t.Fatalf("inner width %d/%d", len(n.keys), len(n.kids))
 		}
 		sum := 0
@@ -65,7 +65,7 @@ func check[K cmp.Ordered, V any](t testing.TB, root *node[K, V]) {
 	walk(root, 0)
 }
 
-func lastKey[K cmp.Ordered, V any](n *node[K, V]) K {
+func lastKey[K cmp.Ordered](n *node[K]) K {
 	for !n.leaf() {
 		n = n.kids[len(n.kids)-1]
 	}
@@ -303,7 +303,7 @@ func TestDiffCost(t *testing.T) {
 	a := b.Map()
 	c := a.With(150001, 1).Without(3000).With(299997, 7)
 	calls := 0
-	diff(a.root, c.root, func(int64, int, bool, int, bool) bool { calls++; return true })
+	diff(a.root, c.root, func(int64, slot, slot) bool { calls++; return true })
 	if calls > 4*maxLeaf {
 		t.Fatalf("diff visited %d entries for 3 changes", calls)
 	}
@@ -528,8 +528,8 @@ func TestDenseAfterDeletes(t *testing.T) {
 	}
 	check(t, m.root)
 	leaves := 0
-	var walk func(n *node[int64, int])
-	walk = func(n *node[int64, int]) {
+	var walk func(n *node[int64])
+	walk = func(n *node[int64]) {
 		if n.leaf() {
 			leaves++
 			return

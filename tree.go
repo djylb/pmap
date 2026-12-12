@@ -19,55 +19,76 @@ const (
 	minDiv = 4
 )
 
-type node[K cmp.Ordered, V any] struct {
-	owner *owner        // the Builder that may change it in place, or nil
-	keys  []K           // leaf: entry keys; inner: least key of each child
-	vals  []V           // leaf only
-	kids  []*node[K, V] // inner only
-	size  int           // entries in the subtree
+type node[K cmp.Ordered] struct {
+	owner *owner
+	keys  []K        // leaf: entry keys; inner: least key of each child
+	vals  valueArray // leaf only
+	kids  []*node[K] // inner only
+	size  int        // entries in the subtree
 }
 
 // owner identifies a Builder. It is not empty, so that two owners never
 // share an address.
 type owner struct{ _ byte }
 
-func (n *node[K, V]) leaf() bool { return n.kids == nil }
+func (n *node[K]) leaf() bool { return n.kids == nil }
 
-func (n *node[K, V]) width() int { return len(n.keys) }
+func (n *node[K]) slot(i int) slot { return slot{n.vals, i} }
 
-// editable returns n itself when o owns it, else a copy that o owns, with
-// room for one more entry.
-func (n *node[K, V]) editable(o *owner) *node[K, V] {
+// copyFrom copies src's suffix into fresh parallel arrays. The keys
+// determine both the length and the capacity of the leaf values.
+// src may be n itself when a builder grows or trims its own node.
+func (n *node[K]) copyFrom(src *node[K], start, capacity int, v valueOps) {
+	width := len(src.keys) - start
+	keys := make([]K, width, capacity)
+	copy(keys, src.keys[start:])
+	n.keys = keys
+	if src.leaf() {
+		n.vals = v.clone(src.vals, start, width, capacity)
+	} else {
+		kids := make([]*node[K], width, capacity)
+		copy(kids, src.kids[start:])
+		n.kids = kids
+	}
+}
+
+// editable returns a node owned by o with room for extra new entries.
+func (n *node[K]) editable(o *owner, v valueOps, extra int) *node[K] {
+	width := len(n.keys) + extra
 	if o != nil && n.owner == o {
+		if width > cap(n.keys) {
+			// A merge may need more than a normal split before redistribution.
+			capacity := min(2*width, maxOf(n)+1)
+			n.copyFrom(n, 0, max(width, capacity), v)
+		}
 		return n
 	}
-	c := &node[K, V]{owner: o, size: n.size}
-	c.keys = append(make([]K, 0, len(n.keys)+1), n.keys...)
-	if n.leaf() {
-		c.vals = append(make([]V, 0, len(n.vals)+1), n.vals...)
-	} else {
-		c.kids = append(make([]*node[K, V], 0, len(n.kids)+1), n.kids...)
-	}
+	c := &node[K]{owner: o, size: n.size}
+	c.copyFrom(n, 0, width, v)
 	return c
 }
 
-// child returns the index of the child of inner node n whose range holds k.
-func (n *node[K, V]) child(k K) int {
-	i, found := slices.BinarySearch(n.keys, k)
-	if found {
-		return i
-	}
-	if i > 0 {
-		i--
+// child finds the last separator at or below k, falling back to
+// slot zero for a new minimum.
+func (n *node[K]) child(k K) int {
+	i := 0
+	for width := len(n.keys); width > 1; {
+		half := width / 2
+		mid := i + half
+		if cmp.Less(k, n.keys[mid]) {
+			mid = i
+		}
+		i = mid
+		width -= half
 	}
 	return i
 }
 
-func get[K cmp.Ordered, V any](n *node[K, V], k K) (V, bool) {
+func get[K cmp.Ordered, V any](n *node[K], k K) (V, bool) {
 	for n != nil {
 		if n.leaf() {
 			if i, ok := slices.BinarySearch(n.keys, k); ok {
-				return n.vals[i], true
+				return view[V](n.vals, len(n.keys))[i], true
 			}
 			break
 		}
@@ -77,27 +98,52 @@ func get[K cmp.Ordered, V any](n *node[K, V], k K) (V, bool) {
 	return zero, false
 }
 
-// set maps k to v below n. It returns the new node, a new right sibling when
-// n split, and whether k was added.
-func set[K cmp.Ordered, V any](o *owner, n *node[K, V], k K, v V) (*node[K, V], *node[K, V], bool) {
+// insert opens a slot in a slice with spare capacity.
+func insert[T any](s []T, i int, entry T) []T {
+	s = s[:len(s)+1]
+	copy(s[i+1:], s[i:])
+	s[i] = entry
+	return s
+}
+
+func (n *node[K]) setLeaf(o *owner, k K, v valueOps, dst *slot) (*node[K], *node[K], bool) {
+	i, found := slices.BinarySearch(n.keys, k)
+	if found {
+		c := n.editable(o, v, 0)
+		*dst = c.slot(i)
+		return c, nil, false
+	}
+	c := n.editable(o, v, 1)
+	if i < c.size {
+		v.move(c.vals, i+1, c.vals, i, c.size-i)
+	}
+	c.keys = insert(c.keys, i, k)
+	c.size++
+	var right *node[K]
+	if len(c.keys) > maxLeaf {
+		right = c.split(o, v, i)
+	}
+	if i < c.size {
+		*dst = c.slot(i)
+	} else {
+		*dst = right.slot(i - c.size)
+	}
+	return c, right, true
+}
+
+// set returns the updated node and any new right sibling. The caller
+// writes the value directly into the final slot, even after a split.
+func set[K cmp.Ordered](o *owner, n *node[K], k K, v valueOps, dst *slot) (*node[K], *node[K], bool) {
 	if n.leaf() {
-		i, found := slices.BinarySearch(n.keys, k)
-		c := n.editable(o)
-		if found {
-			c.vals[i] = v
-			return c, nil, false
-		}
-		c.keys = slices.Insert(c.keys, i, k)
-		c.vals = slices.Insert(c.vals, i, v)
-		c.size++
-		if len(c.keys) <= maxLeaf {
-			return c, nil, true
-		}
-		return c, c.split(o, i), true
+		return n.setLeaf(o, k, v, dst)
 	}
 	i := n.child(k)
-	kid, sib, added := set(o, n.kids[i], k, v)
-	c := n.editable(o)
+	kid, sib, added := set(o, n.kids[i], k, v, dst)
+	extra := 0
+	if sib != nil {
+		extra++
+	}
+	c := n.editable(o, v, extra)
 	c.kids[i], c.keys[i] = kid, kid.keys[0]
 	if added {
 		c.size++
@@ -105,36 +151,32 @@ func set[K cmp.Ordered, V any](o *owner, n *node[K, V], k K, v V) (*node[K, V], 
 	if sib == nil {
 		return c, nil, added
 	}
-	c.keys = slices.Insert(c.keys, i+1, sib.keys[0])
-	c.kids = slices.Insert(c.kids, i+1, sib)
+	c.keys = insert(c.keys, i+1, sib.keys[0])
+	c.kids = insert(c.kids, i+1, sib)
 	if len(c.kids) <= maxInner {
 		return c, nil, added
 	}
-	return c, c.split(o, i+1), added
+	return c, c.split(o, v, i+1), added
 }
 
-// split moves the upper part of the overfull node n, which o owns, into a
-// new right sibling. When the entry at i was appended at the end, n keeps
-// all but it, so that ascending loads leave full nodes.
-func (n *node[K, V]) split(o *owner, i int) *node[K, V] {
+// split moves the upper part of the overfull node n into a new right
+// sibling. Ascending loads leave full nodes.
+func (n *node[K]) split(o *owner, v valueOps, i int) *node[K] {
 	w := len(n.keys)
 	at := w / 2
 	if i == w-1 {
 		at = w - 1
 	}
-	r := &node[K, V]{owner: o}
-	r.keys = append(make([]K, 0, w-at+1), n.keys[at:]...)
+	r := &node[K]{owner: o}
+	r.copyFrom(n, at, w-at+1, v)
 	clear(n.keys[at:])
-	n.keys = n.keys[:at:at]
+	n.keys = n.keys[:at]
 	if n.leaf() {
-		r.vals = append(make([]V, 0, w-at+1), n.vals[at:]...)
-		clear(n.vals[at:])
-		n.vals = n.vals[:at:at]
-		r.size = len(r.keys)
+		v.move(n.vals, at, valueArray{}, 0, w-at)
+		r.size = w - at
 	} else {
-		r.kids = append(make([]*node[K, V], 0, w-at+1), n.kids[at:]...)
 		clear(n.kids[at:])
-		n.kids = n.kids[:at:at]
+		n.kids = n.kids[:at]
 		for _, kid := range r.kids {
 			r.size += kid.size
 		}
@@ -143,9 +185,20 @@ func (n *node[K, V]) split(o *owner, i int) *node[K, V] {
 	return r
 }
 
+// remove drops a child or entry from an editable node.
+func (n *node[K]) remove(v valueOps, i int) {
+	n.keys = slices.Delete(n.keys, i, i+1)
+	if n.leaf() {
+		v.move(n.vals, i, n.vals, i+1, len(n.keys)-i)
+		v.move(n.vals, len(n.keys), valueArray{}, 0, 1)
+	} else {
+		n.kids = slices.Delete(n.kids, i, i+1)
+	}
+}
+
 // del removes k below n. It returns the new node, nil when it is empty, and
 // whether k was there; n itself when it was not.
-func del[K cmp.Ordered, V any](o *owner, n *node[K, V], k K) (*node[K, V], bool) {
+func del[K cmp.Ordered](o *owner, n *node[K], k K, v valueOps) (*node[K], bool) {
 	if n.leaf() {
 		i, found := slices.BinarySearch(n.keys, k)
 		if !found {
@@ -154,107 +207,87 @@ func del[K cmp.Ordered, V any](o *owner, n *node[K, V], k K) (*node[K, V], bool)
 		if len(n.keys) == 1 {
 			return nil, true
 		}
-		c := n.editable(o)
-		c.keys = slices.Delete(c.keys, i, i+1)
-		c.vals = slices.Delete(c.vals, i, i+1)
+		c := n.editable(o, v, 0)
+		c.remove(v, i)
 		c.size--
 		return c, true
 	}
 	i := n.child(k)
-	kid, removed := del(o, n.kids[i], k)
+	kid, removed := del(o, n.kids[i], k, v)
 	if !removed {
 		return n, false
 	}
-	c := n.editable(o)
+	if kid == nil && len(n.kids) == 1 {
+		return nil, true
+	}
+	c := n.editable(o, v, 0)
 	c.size--
 	if kid == nil {
-		if len(c.kids) == 1 {
-			return nil, true
-		}
-		c.keys = slices.Delete(c.keys, i, i+1)
-		c.kids = slices.Delete(c.kids, i, i+1)
+		c.remove(v, i)
 		return c, true
 	}
 	c.kids[i], c.keys[i] = kid, kid.keys[0]
-	if len(c.kids) > 1 && kid.width() < maxOf(kid)/minDiv {
-		c.rebalance(o, i)
+	if len(c.kids) > 1 && len(kid.keys) < maxOf(kid)/minDiv {
+		c.rebalance(o, v, i)
 	}
 	return c, true
 }
 
-func maxOf[K cmp.Ordered, V any](n *node[K, V]) int {
+func maxOf[K cmp.Ordered](n *node[K]) int {
 	if n.leaf() {
 		return maxLeaf
 	}
 	return maxInner
 }
 
-// rebalance merges the underfull child i of n, which o owns, with a
-// neighbour, or spreads their entries evenly when they do not fit in one.
-func (n *node[K, V]) rebalance(o *owner, i int) {
-	j := i + 1
-	if j == len(n.kids) {
-		i, j = i-1, i
+// rebalance joins an underfull child with a neighbour. If the result
+// is too wide, split it evenly just as for insertion.
+func (n *node[K]) rebalance(o *owner, v valueOps, i int) {
+	if i+1 == len(n.kids) {
+		i--
 	}
-	l, r := n.kids[i], n.kids[j]
-	w := l.width() + r.width()
-	if w <= maxOf(l) {
-		m := l.editable(o)
-		m.keys = append(m.keys, r.keys...)
-		m.vals = append(m.vals, r.vals...)
-		m.kids = append(m.kids, r.kids...)
-		m.size += r.size
-		n.kids[i], n.keys[i] = m, m.keys[0]
-		n.keys = slices.Delete(n.keys, j, j+1)
-		n.kids = slices.Delete(n.kids, j, j+1)
+	left, right := n.kids[i], n.kids[i+1]
+	joined := left.editable(o, v, len(right.keys))
+	joined.keys = append(joined.keys, right.keys...)
+	if joined.leaf() {
+		v.move(joined.vals, joined.size, right.vals, 0, right.size)
+	} else {
+		joined.kids = append(joined.kids, right.kids...)
+	}
+	joined.size += right.size
+	n.kids[i], n.keys[i] = joined, joined.keys[0]
+	if len(joined.keys) <= maxOf(joined) {
+		n.remove(v, i+1)
 		return
 	}
-	// Spread: rebuild both from the joined entries.
-	keys := append(append(make([]K, 0, w), l.keys...), r.keys...)
-	at := w / 2
-	nl := &node[K, V]{owner: o, keys: append(make([]K, 0, at+1), keys[:at]...)}
-	nr := &node[K, V]{owner: o, keys: append(make([]K, 0, w-at+1), keys[at:]...)}
-	if l.leaf() {
-		vals := append(append(make([]V, 0, w), l.vals...), r.vals...)
-		nl.vals = append(make([]V, 0, at+1), vals[:at]...)
-		nr.vals = append(make([]V, 0, w-at+1), vals[at:]...)
-		nl.size, nr.size = at, w-at
-	} else {
-		kids := append(append(make([]*node[K, V], 0, w), l.kids...), r.kids...)
-		nl.kids = append(make([]*node[K, V], 0, at+1), kids[:at]...)
-		nr.kids = append(make([]*node[K, V], 0, w-at+1), kids[at:]...)
-		for _, kid := range nl.kids {
-			nl.size += kid.size
-		}
-		nr.size = l.size + r.size - nl.size
-	}
-	n.kids[i], n.keys[i] = nl, nl.keys[0]
-	n.kids[j], n.keys[j] = nr, nr.keys[0]
+	sib := joined.split(o, v, 0)
+	n.kids[i+1], n.keys[i+1] = sib, sib.keys[0]
 }
 
-// treeSet maps k to v in the tree at root.
-func treeSet[K cmp.Ordered, V any](o *owner, root *node[K, V], k K, v V) (*node[K, V], bool) {
+func treeSet[K cmp.Ordered, V any](o *owner, root *node[K], k K, val V) *node[K] {
 	if root == nil {
-		return &node[K, V]{owner: o, keys: []K{k}, vals: []V{v}, size: 1}, true
+		vals := arrayOf([]V{val})
+		return &node[K]{owner: o, keys: []K{k}, vals: vals, size: 1}
 	}
-	root, sib, added := set(o, root, k, v)
+	var dst slot
+	root, sib, _ := set(o, root, k, operations[V](), &dst)
+	view[V](dst.array, dst.index+1)[dst.index] = val
 	if sib != nil {
-		root = &node[K, V]{
+		root = &node[K]{
 			owner: o,
 			keys:  []K{root.keys[0], sib.keys[0]},
-			kids:  []*node[K, V]{root, sib},
+			kids:  []*node[K]{root, sib},
 			size:  root.size + sib.size,
 		}
 	}
-	return root, added
+	return root
 }
 
-// treeDel removes k from the tree at root.
-func treeDel[K cmp.Ordered, V any](o *owner, root *node[K, V], k K) (*node[K, V], bool) {
+func treeDel[K cmp.Ordered](o *owner, root *node[K], k K, v valueOps) (*node[K], bool) {
 	if root == nil {
 		return nil, false
 	}
-	root, removed := del(o, root, k)
+	root, removed := del(o, root, k, v)
 	for root != nil && !root.leaf() && len(root.kids) == 1 {
 		root = root.kids[0]
 	}
@@ -271,7 +304,7 @@ const (
 
 // ascend yields entries in ascending key order from the lower bound set by
 // mode. It reports false when yield stopped.
-func ascend[K cmp.Ordered, V any](n *node[K, V], bound K, mode seekMode, yield func(K, V) bool) bool {
+func ascend[K cmp.Ordered, V any](n *node[K], bound K, mode seekMode, yield func(K, V) bool) bool {
 	if n.leaf() {
 		i := 0
 		if mode != seekAll {
@@ -281,8 +314,9 @@ func ascend[K cmp.Ordered, V any](n *node[K, V], bound K, mode seekMode, yield f
 				i++
 			}
 		}
-		for ; i < len(n.keys); i++ {
-			if !yield(n.keys[i], n.vals[i]) {
+		keys, vals := n.keys, view[V](n.vals, len(n.keys))
+		for ; i < len(keys); i++ {
+			if !yield(keys[i], vals[i]) {
 				return false
 			}
 		}
@@ -303,15 +337,16 @@ func ascend[K cmp.Ordered, V any](n *node[K, V], bound K, mode seekMode, yield f
 
 // descend yields the entries of n with keys below before (all when !from),
 // in descending order.
-func descend[K cmp.Ordered, V any](n *node[K, V], before K, from bool, yield func(K, V) bool) bool {
+func descend[K cmp.Ordered, V any](n *node[K], before K, from bool, yield func(K, V) bool) bool {
 	if n.leaf() {
 		i := len(n.keys) - 1
 		if from {
 			j, _ := slices.BinarySearch(n.keys, before)
 			i = j - 1
 		}
+		keys, vals := n.keys, view[V](n.vals, len(n.keys))
 		for ; i >= 0; i-- {
-			if !yield(n.keys[i], n.vals[i]) {
+			if !yield(keys[i], vals[i]) {
 				return false
 			}
 		}
@@ -331,7 +366,7 @@ func descend[K cmp.Ordered, V any](n *node[K, V], before K, from bool, yield fun
 }
 
 // rank returns the number of keys below k in n.
-func rank[K cmp.Ordered, V any](n *node[K, V], k K) int {
+func rank[K cmp.Ordered](n *node[K], k K) int {
 	r := 0
 	for n != nil {
 		if n.leaf() {
@@ -348,7 +383,7 @@ func rank[K cmp.Ordered, V any](n *node[K, V], k K) int {
 }
 
 // at returns the entry of index i (0 ≤ i < n.size) in key order.
-func at[K cmp.Ordered, V any](n *node[K, V], i int) (K, V) {
+func at[K cmp.Ordered, V any](n *node[K], i int) (K, V) {
 	for !n.leaf() {
 		for _, kid := range n.kids {
 			if i < kid.size {
@@ -358,22 +393,20 @@ func at[K cmp.Ordered, V any](n *node[K, V], i int) (K, V) {
 			i -= kid.size
 		}
 	}
-	return n.keys[i], n.vals[i]
+	return n.keys[i], view[V](n.vals, len(n.keys))[i]
 }
 
 // trim gives the nodes that o owns, which inserts may have left with spare
 // room, their exact size. Nodes that o owns are only below others it owns,
 // so trim costs what the Builder touched.
-func (n *node[K, V]) trim(o *owner) {
+func (n *node[K]) trim(o *owner, v valueOps) {
 	if n.owner != o {
 		return
 	}
 	if cap(n.keys)-len(n.keys) > 1 {
-		n.keys = slices.Clone(n.keys)
-		n.vals = slices.Clone(n.vals)
-		n.kids = slices.Clone(n.kids)
+		n.copyFrom(n, 0, len(n.keys), v)
 	}
 	for _, kid := range n.kids {
-		kid.trim(o)
+		kid.trim(o, v)
 	}
 }
