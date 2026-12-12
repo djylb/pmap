@@ -119,10 +119,11 @@ func (n *node[K]) setLeaf(o *owner, k K, v valueOps, dst *slot) (*node[K], *node
 	}
 	c.keys = insert(c.keys, i, k)
 	c.size++
-	var right *node[K]
-	if len(c.keys) > maxLeaf {
-		right = c.split(o, v, i)
+	if len(c.keys) <= maxLeaf {
+		*dst = c.slot(i)
+		return c, nil, true
 	}
+	right := c.split(o, v, i)
 	if i < c.size {
 		*dst = c.slot(i)
 	} else {
