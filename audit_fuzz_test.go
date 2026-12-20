@@ -38,7 +38,7 @@ func FuzzAuditVersions(f *testing.F) {
 			return v
 		}
 		for i := 0; i+2 < len(data); i += 3 {
-			key, value := int64(int8(data[i+1])), int(int8(data[i+2]))
+			key, value := int64(data[i+1])-128, int(data[i+2])-128
 			switch data[i] % 6 {
 			case 0:
 				b.Set(key, value)
